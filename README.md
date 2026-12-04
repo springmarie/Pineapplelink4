@@ -1,6 +1,6 @@
 # Pineapplelink
 
-A dark creator-first payment-link platform starter built with Next.js App Router, TypeScript, Prisma, PostgreSQL, NextAuth credentials, and dual Square/Stripe checkout adapters.
+A dark creator-first payment-link platform built with the Next.js App Router, TypeScript, Prisma on Cloudflare D1, NextAuth credentials, and dual Square/Stripe checkout adapters. It runs as a single Cloudflare Worker (via OpenNext) and is published with Freebuff Sites.
 
 ## What is included
 - Creator registration and sign-in
@@ -19,17 +19,97 @@ A dark creator-first payment-link platform starter built with Next.js App Router
 - Do not deploy with demo secrets. Use strong random secrets, HTTPS, rate limiting, email verification, CSRF protections appropriate to your deployment, and a security review.
 - Webhook signatures are verified before recording payment completion.
 
-## Setup
-1. Install Node.js 20+ and PostgreSQL.
-2. Copy `.env.example` to `.env` and fill in values.
-3. `npm install`
-4. `npx prisma migrate dev --name init`
-5. `npm run dev`
+## Runtime model
+- The app is built with `@opennextjs/cloudflare` and deployed as a Worker plus static assets.
+- The database is a **Cloudflare D1** binding named `DB` (SQLite). There is no PostgreSQL server, connection string, or pooler in this setup.
+- Prisma uses the `@prisma/adapter-d1` driver adapter and an engine-less client (`engineType = "client"`). The client is constructed per request so it can read the Worker's `DB` binding (`src/lib/db.ts`).
+- Prisma's query compiler is shipped as a Worker module (wasm). `scripts/inline-prisma-wasm.mjs` rewrites the generated client to load it with a static `import` instead of a filesystem read or bundler-specific import; it runs as part of `npm run build`.
+- Object storage and the framework cache use R2 bindings (`FILES`, `NEXT_INC_CACHE_R2_BUCKET`) supplied by Sites.
 
-For deployment, use `npm run build` and `npm start`.
+## Local development
+
+Requirements: Node.js 20.9+ (Next.js 16) and npm.
+
+1. `npm install`
+2. Copy `.env.example` to `.env` and fill in values. For local development `DATABASE_URL="file:./dev.db"` is only used by the Prisma CLI; the running app talks to the local D1 binding, not to that file.
+3. Generate the Prisma client: `npx prisma generate`
+4. Start the app: `npm run dev`
+
+`next.config.ts` calls `initOpenNextCloudflareForDev`, so `next dev` serves the same `DB` and `FILES` bindings as the Worker. Local D1 state is stored under `.wrangler/` (SQLite files), so there is no separate database service to install.
+
+### Initialize the local database
+
+The schema bootstrap route creates the D1 tables. It is protected by `DB_INIT_TOKEN` and is idempotent, so it is safe to call more than once:
+
+```bash
+curl -X POST http://localhost:3000/api/system/init \
+  -H "x-init-token: $DB_INIT_TOKEN"
+```
+
+It responds with `{"ok":true,"statements":N}`. Requests without the matching header return 401.
+
+### Production build (local)
+
+`npm run build` runs `prisma generate`, the Prisma wasm loader script, and `next build`. `npm start` serves the Next.js Node server, which is useful for checking the app outside the Worker, but it is not how the site is deployed.
+
+## Database schema changes
+
+`prisma/schema.prisma` uses the SQLite provider because it targets D1. D1 is not a Prisma migration target, so deployed schema changes are applied from SQL:
+
+1. Edit `prisma/schema.prisma`.
+2. Regenerate the D1 DDL and review it:
+   ```bash
+   npx prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script > prisma/d1.sql
+   ```
+3. Copy the statements into `prisma/d1.sql` **and** `src/lib/d1-schema.ts` (the route imports the SQL as a string; the two must match).
+4. Apply it to the deployed D1 database:
+   ```bash
+   curl -X POST https://<your-site>/api/system/init -H "x-init-token: $DB_INIT_TOKEN"
+   ```
+   The route rewrites `CREATE TABLE` / `CREATE INDEX` to `IF NOT EXISTS`, so applying it is safe, but it does not drop or alter existing tables. For a breaking change, write the `ALTER TABLE` statements yourself and apply them before deploying code that needs them.
+5. Commit the schema, `prisma/d1.sql`, and `src/lib/d1-schema.ts` together.
+
+`npx prisma migrate dev --name <name>` still works for the local `prisma/dev.db` file and records history in `prisma/migrations/`, but that history is **not** applied to D1 and should not be treated as the deployed schema. `prisma/dev.db` is gitignored.
+
+## Deploying to Freebuff Sites
+
+1. Push the repository (the site builds from the project root).
+2. Add the database and storage bindings to the site environment:
+   - `DB` — D1 database
+   - `FILES` — R2 bucket
+   - `NEXT_INC_CACHE_R2_BUCKET` is provided by Sites automatically.
+3. Set the secrets listed below in **Sites → Secrets** (not in a committed file).
+4. Build and deploy through Sites; it runs `npm run build` and packages the Worker from `freebuff-sites-build/manifest.json`.
+5. Initialize the schema against the deployed database:
+   ```bash
+   curl -X POST https://pineapplelink-gygt39-preview.freebuff.site/api/system/init \
+     -H "x-init-token: $DB_INIT_TOKEN"
+   ```
+6. Load the site and check `/`, `/login`, `/register`, a creator page, and a payment page.
+
+`freebuff.wrangler.jsonc` is generated by Sites and is regenerated when publishing; treat it as output. The OpenNext config lives in `freebuff.open-next.config.ts`.
+
+## Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | Prisma CLI only. Use `file:./dev.db` locally; the app itself uses the `DB` binding. |
+| `NEXTAUTH_URL` | Base URL of the deployment (e.g. `https://…freebuff.site`). |
+| `NEXTAUTH_SECRET` | Session/JWT signing secret. Generate with `openssl rand -hex 32`. |
+| `NEXT_PUBLIC_APP_URL` | Public base URL used for links and redirects. |
+| `ADMIN_EMAILS` | Comma-separated admin allowlist, compared case-insensitively. |
+| `DB_INIT_TOKEN` | Header token for `POST /api/system/init`. Generate a long random value. |
+| `TOKEN_ENCRYPTION_KEY` | 32-byte hex key for AES-256-GCM encryption of Square tokens. |
+| `PAYMENTS_LIVE_ENABLED` | `false` by default; set `true` only after provider approval. |
+| `DEFAULT_PLATFORM_FEE_BPS` | Default platform fee in basis points (500 = 5%). |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Stripe API and webhook signing secrets. |
+| `STRIPE_CONNECT_COUNTRY` | Country for Stripe Connect accounts. |
+| `SQUARE_ACCESS_TOKEN`, `SQUARE_LOCATION_ID`, `SQUARE_ENVIRONMENT` | Square API access. |
+| `SQUARE_WEBHOOK_SIGNATURE_KEY`, `SQUARE_WEBHOOK_NOTIFICATION_URL` | Square webhook verification and registration URL. |
+| `SQUARE_APPLICATION_ID`, `SQUARE_APPLICATION_SECRET` | Square OAuth seller authorization. |
 
 ## Admin
-Set `ADMIN_EMAILS` to a comma-separated list of trusted email addresses. Admin access is derived server-side from this allowlist.
+Set `ADMIN_EMAILS` to a comma-separated list of trusted email addresses. Admin access is derived server-side from this allowlist: `/admin` redirects non-admins to `/dashboard`, and `/api/admin/fee` returns 403.
 
 ## Provider setup
 ### Stripe
@@ -54,6 +134,7 @@ Webhook endpoint: `POST /api/webhooks/square`
 Before enabling real creator payouts, implement provider-approved connected seller accounts:
 - Stripe Connect Express/Custom (subject to Stripe approval and country/product eligibility), or
 - Square's approved seller/partner model where available for your use case.
+
 Each creator must complete provider onboarding and required identity/business verification. Store provider account IDs, never payout credentials. Payment checkout must be created on behalf of the connected seller using the provider's approved APIs and fee model. This project leaves that step as an explicit integration boundary rather than pretending ordinary merchant checkout pays creators directly.
 
 ## V2 creator marketplace additions
@@ -67,7 +148,7 @@ Each creator must complete provider onboarding and required identity/business ve
 ### Additional V2 setup
 Set `SQUARE_APPLICATION_ID`, `SQUARE_APPLICATION_SECRET`, and a 32-byte hex `TOKEN_ENCRYPTION_KEY`. Subscribe Stripe webhooks to `account.updated` and `checkout.session.completed`.
 
-Run `npx prisma migrate dev --name creator_marketplace_v2` after updating the schema. For production databases, use a reviewed migration deployment workflow rather than `migrate dev`.
+Apply the V2 schema changes with the D1 workflow above (edit the schema, regenerate `prisma/d1.sql`, then call `/api/system/init`).
 
 ### Stripe Connect caveats
 This implementation uses Express connected accounts and destination charges. Confirm charge type, country eligibility, platform liability, disputes/refunds, disclosures, and pricing with Stripe before production.
@@ -78,16 +159,14 @@ Creators can add their PayPal.Me URL, Cash App $Cashtag, and Venmo username in `
 These are destination links/handles, not authenticated account connections or OAuth integrations. Pineapplelink does not receive or store PayPal, Cash App, or Venmo passwords, and should never ask creators to provide them. PayPal marketplace onboarding/payouts require separate PayPal partner approval and an eligible product integration; Cash App and Venmo handles alone do not provide a platform payout API. Use each provider's approved business/merchant products for automated settlement.
 
 ## Creator branding and profile management
-The creator dashboard now includes display name, short tagline, bio, HTTPS avatar URL, and accent-color controls. Public creator profiles and payment pages use the saved accent color and avatar. Image uploads are not included; the avatar field accepts a hosted HTTPS image URL.
+The creator dashboard includes display name, short tagline, bio, HTTPS avatar URL, and accent-color controls. Public creator profiles and payment pages use the saved accent color and avatar. Image uploads are not included; the avatar field accepts a hosted HTTPS image URL.
 
-The Prisma User model includes PayPal.Me, Cash App, Venmo, and branding fields. After pulling these changes, create and apply a migration:
-`npx prisma migrate dev --name creator_direct_payments_and_branding`
-Then run `npx prisma generate`.
+The Prisma `User` model includes PayPal.Me, Cash App, Venmo, and branding fields. Apply schema updates through the D1 workflow above.
 
 ## V4 supporter experience
 - Flexible payment pages offer quick amounts ($1, $3, $5, $10, $25).
 - Supporters can choose to appear as anonymous in the creator dashboard.
-- Optional email is passed to Stripe as a receipt email for eligible card payments.
+- An optional email is passed to Stripe as a receipt email for eligible card payments.
 - Creators can download a QR PNG for each payment link from their dashboard.
 - QR codes are generated in the browser using the `qrcode` package.
 
