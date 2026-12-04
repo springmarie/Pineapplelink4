@@ -40,7 +40,7 @@ Requirements: Node.js 20.9+ (Next.js 16) and npm.
 
 ### Initialize the local database
 
-The schema bootstrap route creates the D1 tables. It is protected by `DB_INIT_TOKEN` and is idempotent, so it is safe to call more than once:
+The schema bootstrap route creates the D1 tables. It is protected by `DB_INIT_TOKEN` and only bootstraps an empty database: once any application table exists it returns 409 and runs no DDL at all, so it cannot reset, re-create, or otherwise touch an initialized schema:
 
 ```bash
 curl -X POST http://localhost:3000/api/system/init \
@@ -63,11 +63,11 @@ It responds with `{"ok":true,"statements":N}`. Requests without the matching hea
    npx prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script > prisma/d1.sql
    ```
 3. Copy the statements into `prisma/d1.sql` **and** `src/lib/d1-schema.ts` (the route imports the SQL as a string; the two must match).
-4. Apply it to the deployed D1 database:
+4. Bootstrap an **empty** deployed D1 database only:
    ```bash
    curl -X POST https://<your-site>/api/system/init -H "x-init-token: $DB_INIT_TOKEN"
    ```
-   The route rewrites `CREATE TABLE` / `CREATE INDEX` to `IF NOT EXISTS`, so applying it is safe, but it does not drop or alter existing tables. For a breaking change, write the `ALTER TABLE` statements yourself and apply them before deploying code that needs them.
+   The route refuses to run once any application table exists (it responds 409), so an initialized database cannot be bootstrapped again even with the token. For any later change, write the `ALTER TABLE` statements yourself and apply them before deploying code that needs them; drop and re-create the database only if you deliberately want a fresh bootstrap.
 5. Commit the schema, `prisma/d1.sql`, and `src/lib/d1-schema.ts` together.
 
 `npx prisma migrate dev --name <name>` still works for the local `prisma/dev.db` file and records history in `prisma/migrations/`, but that history is **not** applied to D1 and should not be treated as the deployed schema. `prisma/dev.db` is gitignored.
@@ -81,7 +81,7 @@ It responds with `{"ok":true,"statements":N}`. Requests without the matching hea
    - `NEXT_INC_CACHE_R2_BUCKET` is provided by Sites automatically.
 3. Set the secrets listed below in **Sites → Secrets** (not in a committed file).
 4. Build and deploy through Sites; it runs `npm run build` and packages the Worker from `freebuff-sites-build/manifest.json`.
-5. Initialize the schema against the deployed database:
+5. Bootstrap the schema of a fresh, empty deployed database (the route returns 409 once the tables exist, so this only works before the schema is created):
    ```bash
    curl -X POST https://pineapplelink-gygt39-preview.freebuff.site/api/system/init \
      -H "x-init-token: $DB_INIT_TOKEN"
@@ -99,7 +99,7 @@ It responds with `{"ok":true,"statements":N}`. Requests without the matching hea
 | `NEXTAUTH_SECRET` | Session/JWT signing secret. Generate with `openssl rand -hex 32`. |
 | `NEXT_PUBLIC_APP_URL` | Public base URL used for links and redirects. |
 | `ADMIN_EMAILS` | Comma-separated admin allowlist, compared case-insensitively. |
-| `DB_INIT_TOKEN` | Header token for `POST /api/system/init`. Generate a long random value. |
+| `DB_INIT_TOKEN` | Header token for `POST /api/system/init`, which only bootstraps an empty database. Generate a long random value; it is not needed once the schema exists. |
 | `TOKEN_ENCRYPTION_KEY` | 32-byte hex key for AES-256-GCM encryption of Square tokens. |
 | `PAYMENTS_LIVE_ENABLED` | `false` by default; set `true` only after provider approval. |
 | `DEFAULT_PLATFORM_FEE_BPS` | Default platform fee in basis points (500 = 5%). |
