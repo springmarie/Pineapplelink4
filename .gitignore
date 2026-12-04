@@ -11,3 +11,4 @@ src/generated
 prisma/dev.db
 prisma/dev.db-journal
 *.zip
+*.tsbuildinfo
