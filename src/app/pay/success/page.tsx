@@ -1,0 +1,2 @@
+import Link from "next/link";
+export default function Success(){return <main style={{maxWidth:560,margin:"90px auto",textAlign:"center"}}><div className="card"><div style={{fontSize:48}}>💜</div><h1 style={{font:"700 36px Space Grotesk"}}>Thanks for your support!</h1><p className="muted">Your payment provider is processing your checkout. Your creator will see the payment after the provider confirms it. If you supplied an email, Stripe may send a receipt according to payment and account settings.</p><Link className="btn" href="/">Back to Pineapplelink</Link></div></main>}
