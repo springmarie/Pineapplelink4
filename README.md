@@ -23,7 +23,8 @@ A dark creator-first payment-link platform built with the Next.js App Router, Ty
 - The app is built with `@opennextjs/cloudflare` and deployed as a Worker plus static assets.
 - The database is a **Cloudflare D1** binding named `DB` (SQLite). There is no PostgreSQL server, connection string, or pooler in this setup.
 - Prisma uses the `@prisma/adapter-d1` driver adapter and an engine-less client (`engineType = "client"`). The client is constructed per request so it can read the Worker's `DB` binding (`src/lib/db.ts`).
-- Prisma's query compiler is shipped as a Worker module (wasm). `scripts/inline-prisma-wasm.mjs` rewrites the generated client to load it with a static `import` instead of a filesystem read or bundler-specific import; it runs as part of `npm run build`.
+- The `prisma-client` generator emits ESM into `src/generated/prisma` with `runtime = "workerd"`, so Prisma loads its query compiler through a `./query_compiler_bg.wasm?module` import that Wrangler bundles as a Worker module. The generated directory is not committed; `prisma generate` recreates it.
+- `next.config.ts` excludes the Prisma CLI and Next's unused compiled engines from `outputFileTracingExcludes`; otherwise Next traces those wasm files (and an unrelated OG font) into the server bundle and Wrangler refuses the module set.
 - Object storage and the framework cache use R2 bindings (`FILES`, `NEXT_INC_CACHE_R2_BUCKET`) supplied by Sites.
 
 ## Local development
@@ -50,7 +51,7 @@ It responds with `{"ok":true,"statements":N}`. Requests without the matching hea
 
 ### Production build (local)
 
-`npm run build` runs `prisma generate`, the Prisma wasm loader script, and `next build`. `npm start` serves the Next.js Node server, which is useful for checking the app outside the Worker, but it is not how the site is deployed.
+`npm run build` runs `prisma generate` and `next build`. `npm start` serves the Next.js Node server, which is useful for checking the app outside the Worker, but it is not how the site is deployed.
 
 ## Database schema changes
 
